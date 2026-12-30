@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::ClipboardService,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -66,6 +67,8 @@ pub struct Service {
     emulation_status: Status,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
+    /// keep track of all connected incoming peer socket addresses (for clipboard sync)
+    incoming_peers: HashSet<SocketAddr>,
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
@@ -75,6 +78,8 @@ pub struct Service {
     /// a token instead of `Notify` so the signal is not lost if it arrives early
     notify_window_id: Option<CancellationToken>,
     hooks: HookCommands,
+    /// cross-platform bidirectional clipboard sync over mTLS TCP
+    clipboard: ClipboardService,
 }
 
 #[derive(Debug)]
@@ -178,6 +183,15 @@ impl Service {
         let resolver = DnsResolver::new()?;
 
         let port = config.port();
+        let clipboard = ClipboardService::new(
+            config.clipboard_enabled(),
+            port,
+            config.clipboard_max_size_bytes(),
+            config.cert_path(),
+            authorized_keys.clone(),
+        )
+        .await;
+
         let service = Self {
             config,
             capture,
@@ -194,11 +208,13 @@ impl Service {
             emulation_status: Default::default(),
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
+            incoming_peers: Default::default(),
             next_trigger_handle: 0,
             capture_window_id,
             emulation_window_id,
             notify_window_id,
             hooks: HookCommands::default(),
+            clipboard,
         };
         Ok(service)
     }
@@ -215,6 +231,7 @@ impl Service {
         for handle in active {
             self.activate_client(handle);
         }
+        self.sync_clipboard_targets();
 
         #[cfg(windows)]
         let close_requested = crate::close_request::listen()?;
@@ -226,7 +243,7 @@ impl Service {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
-                event = self.emulation.event() => self.handle_emulation_event(event),
+                event = self.emulation.event() => self.handle_emulation_event(event).await,
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
@@ -239,6 +256,8 @@ impl Service {
         }
 
         log::info!("terminating service ...");
+        log::debug!("terminating clipboard ...");
+        self.clipboard.terminate().await;
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
         log::debug!("terminating emulation ...");
@@ -376,7 +395,7 @@ impl Service {
         }
     }
 
-    fn handle_emulation_event(&mut self, event: EmulationEvent) {
+    async fn handle_emulation_event(&mut self, event: EmulationEvent) {
         match event {
             EmulationEvent::ConnectionAttempt { fingerprint } => {
                 self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
@@ -386,6 +405,8 @@ impl Service {
                 pos,
                 fingerprint,
             } => {
+                self.incoming_peers.insert(addr);
+                self.sync_clipboard_targets();
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
                     self.add_incoming(addr, pos, fingerprint.clone());
@@ -399,6 +420,8 @@ impl Service {
                 }
             }
             EmulationEvent::Disconnected { addr } => {
+                self.incoming_peers.remove(&addr);
+                self.sync_clipboard_targets();
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
@@ -407,6 +430,8 @@ impl Service {
                 Ok(port) => {
                     let changed = self.port != port;
                     self.port = port;
+                    self.clipboard.change_port(port).await;
+                    self.sync_clipboard_targets();
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                     // keep a port set in the window across restarts
                     if changed {
@@ -427,6 +452,8 @@ impl Service {
             }
             EmulationEvent::ReleaseNotify => self.capture.release(),
             EmulationEvent::Connected { addr, fingerprint } => {
+                self.incoming_peers.insert(addr);
+                self.sync_clipboard_targets();
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
             }
             EmulationEvent::PeerHello { addr, commit } => {
@@ -469,11 +496,49 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.sync_clipboard_to_client(handle);
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                self.clipboard.nudge();
                 self.spawn_hook_command(handle, HookKind::Leave);
+            }
+        }
+    }
+
+    fn sync_clipboard_targets(&self) {
+        let mut targets = HashSet::new();
+        for (c, s) in self.client_manager.clients() {
+            if !s.active {
+                continue;
+            }
+            if let Some(active) = s.active_addr {
+                targets.insert(active);
+            } else {
+                for ip in s.ips {
+                    targets.insert(SocketAddr::new(ip, c.port));
+                }
+            }
+        }
+        for addr in &self.incoming_peers {
+            let ip = addr.ip();
+            if !targets.iter().any(|t| t.ip() == ip) {
+                targets.insert(self.clipboard.incoming_target(ip));
+            }
+        }
+        self.clipboard.set_targets(targets);
+    }
+
+    fn sync_clipboard_to_client(&self, handle: ClientHandle) {
+        let Some((c, s)) = self.client_manager.get_state(handle) else {
+            return;
+        };
+        if let Some(active) = s.active_addr {
+            self.clipboard.sync_to(active);
+        } else {
+            for ip in s.ips {
+                self.clipboard.sync_to(SocketAddr::new(ip, c.port));
             }
         }
     }
@@ -491,6 +556,7 @@ impl Service {
                 }
                 let ips = ips.unwrap_or_default();
                 self.client_manager.set_dns_ips(handle, ips);
+                self.sync_clipboard_targets();
                 handle
             }
         };
@@ -616,6 +682,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.sync_clipboard_targets();
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -642,6 +709,7 @@ impl Service {
         if self.client_manager.activate_client(handle) {
             /* notify capture and frontends */
             self.capture.create(handle, pos, CaptureType::Default);
+            self.sync_clipboard_targets();
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
         }
@@ -671,11 +739,13 @@ impl Service {
         {
             self.capture.destroy(handle);
         }
+        self.sync_clipboard_targets();
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
 
     fn update_fix_ips(&mut self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
         self.client_manager.set_fix_ips(handle, fix_ips);
+        self.sync_clipboard_targets();
         self.broadcast_client(handle);
     }
 
@@ -689,6 +759,7 @@ impl Service {
 
     fn update_port(&mut self, handle: ClientHandle, port: u16) {
         self.client_manager.set_port(handle, port);
+        self.sync_clipboard_targets();
         self.broadcast_client(handle);
     }
 

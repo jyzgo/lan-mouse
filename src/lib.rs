@@ -1,6 +1,7 @@
 mod capture;
 pub mod capture_test;
 pub mod client;
+pub mod clipboard;
 #[cfg(windows)]
 mod close_request;
 pub mod config;

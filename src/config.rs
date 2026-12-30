@@ -65,6 +65,8 @@ struct ConfigToml {
     capture_backend: Option<CaptureBackend>,
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
+    clipboard: Option<bool>,
+    clipboard_max_size_mb: Option<u32>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
@@ -507,6 +509,25 @@ impl Config {
             .port
             .or(self.config_toml.as_ref().and_then(|c| c.port))
             .unwrap_or(DEFAULT_PORT)
+    }
+
+    /// whether cross-platform clipboard synchronization is enabled (default: true)
+    pub fn clipboard_enabled(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard)
+            .unwrap_or(true)
+    }
+
+    /// maximum clipboard payload size in bytes (default: 20 MiB)
+    pub fn clipboard_max_size_bytes(&self) -> usize {
+        let mb = self
+            .config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard_max_size_mb)
+            .unwrap_or(20)
+            .clamp(1, 100);
+        (mb as usize) * 1024 * 1024
     }
 
     pub fn wait_for_window(&self) -> bool {
